@@ -3,6 +3,8 @@ uscite dopo. Un record per ISIN, con l'elenco dei mercati; i titoli scaduti si s
 
 import json
 import os
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -14,6 +16,9 @@ NS_FULL = "{urn:iso:std:iso:20022:tech:xsd:auth.017.001.02}"
 NS_DELTA = "{urn:iso:std:iso:20022:tech:xsd:auth.036.001.03}"
 # Ogni mercato manda a ESMA il suo nome del titolo: si preferisce quello dei mercati italiani, poi quello letto per primo.
 NAME_VENUES = ["MOTX", "ETLX", "XMOT", "HMTF"]
+# Attese prima di riprovare una richiesta a ESMA: il 6/12/2026 l'elenco dei file ha risposto "504 Gateway Time-out"
+# e il giro si è fermato.
+RETRY_WAITS = [30, 120, 300]
 
 
 def name_rank(venue):
@@ -38,6 +43,23 @@ def merge(bonds, data, venue, overwrite):
             bond[key] = value
 
 
+def retrying(action):
+    """Esegue `action`; con un errore del server (5xx), di rete o un tempo scaduto riprova dopo le attese di
+    RETRY_WAITS."""
+    for wait in RETRY_WAITS + [None]:
+        try:
+            return action()
+        except urllib.error.HTTPError as error:
+            if error.code < 500 or wait is None:
+                raise
+            print(f"ESMA: errore {error.code}, nuovo tentativo tra {wait} s", flush=True)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            if wait is None:
+                raise
+            print(f"ESMA: {error}, nuovo tentativo tra {wait} s", flush=True)
+        time.sleep(wait)
+
+
 def files(file_type, since, until):
     """File FIRDS di un tipo pubblicati tra due date (comprese)."""
     query = {
@@ -47,8 +69,12 @@ def files(file_type, since, until):
         "wt": "json", "rows": "500", "fl": "file_name,download_link,publication_date",
     }
     url = SOLR + "?" + urllib.parse.urlencode(query, doseq=True)
-    with urllib.request.urlopen(url, timeout=60) as response:
-        docs = json.load(response)["response"]["docs"]
+
+    def fetch():
+        with urllib.request.urlopen(url, timeout=60) as response:
+            return json.load(response)["response"]["docs"]
+
+    docs = retrying(fetch)
     return sorted(docs, key=lambda d: d["file_name"])
 
 
@@ -56,7 +82,9 @@ def download(url, folder):
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, url.rsplit("/", 1)[1])
     if not os.path.exists(path):
-        urllib.request.urlretrieve(url, path)
+        # Prima in un file temporaneo: uno scaricamento interrotto non resta nella cache come file buono.
+        retrying(lambda: urllib.request.urlretrieve(url, path + ".part"))
+        os.replace(path + ".part", path)
     return path
 
 
